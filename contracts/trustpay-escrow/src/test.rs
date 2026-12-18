@@ -2024,6 +2024,7 @@ fn test_arbiter_staking_and_get_arbiter_info() {
     let env = Env::default();
     env.mock_all_auths();
 
+    let env = Env::default();
     let contract_id = env.register(TrustPayEscrow, ());
     let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
 
@@ -2157,7 +2158,7 @@ fn test_arbiter_unstake_blocked_during_active_disputes() {
         &Some(freelancer_addr.clone()),
         &arbiter_addr,
         &token_contract,
-        &amounts,
+        &p2_amounts,
         &false,
     );
 
