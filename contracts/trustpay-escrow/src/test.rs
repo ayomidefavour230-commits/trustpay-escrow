@@ -2019,14 +2019,93 @@ fn test_extend_deadline_moves_expiry_forward() {
     assert_eq!(token_client.balance(&client_addr), 1000);
 }
 
+mod mock_revocable_token {
+    use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+
+    #[contracttype]
+    pub enum TokenKey {
+        Balance(Address),
+        Frozen(Address),
+    }
+
+    #[contract]
+    pub struct MockRevocableToken;
+
+    #[contractimpl]
+    impl MockRevocableToken {
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            let cur: i128 = env
+                .storage()
+                .persistent()
+                .get(&TokenKey::Balance(to.clone()))
+                .unwrap_or(0);
+            env.storage()
+                .persistent()
+                .set(&TokenKey::Balance(to), &(cur + amount));
+        }
+
+        pub fn freeze(env: Env, account: Address) {
+            env.storage()
+                .persistent()
+                .set(&TokenKey::Frozen(account), &true);
+        }
+
+        pub fn unfreeze(env: Env, account: Address) {
+            env.storage()
+                .persistent()
+                .remove(&TokenKey::Frozen(account));
+        }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            env.storage()
+                .persistent()
+                .get(&TokenKey::Balance(id))
+                .unwrap_or(0)
+        }
+
+        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+            from.require_auth();
+            let from_frozen: bool = env
+                .storage()
+                .persistent()
+                .get(&TokenKey::Frozen(from.clone()))
+                .unwrap_or(false);
+            let to_frozen: bool = env
+                .storage()
+                .persistent()
+                .get(&TokenKey::Frozen(to.clone()))
+                .unwrap_or(false);
+            assert!(!from_frozen, "Source account trustline frozen");
+            assert!(!to_frozen, "Destination account trustline frozen");
+            assert!(amount >= 0, "Negative transfer amount");
+
+            let from_bal = Self::balance(env.clone(), from.clone());
+            assert!(from_bal >= amount, "Insufficient balance");
+            env.storage()
+                .persistent()
+                .set(&TokenKey::Balance(from), &(from_bal - amount));
+
+            let to_bal = Self::balance(env.clone(), to.clone());
+            env.storage()
+                .persistent()
+                .set(&TokenKey::Balance(to), &(to_bal + amount));
+        }
+    }
+}
+
 #[test]
 fn test_arbiter_staking_and_get_arbiter_info() {
     let env = Env::default();
     env.mock_all_auths();
 
     let env = Env::default();
+    env.mock_all_auths();
+
     let contract_id = env.register(TrustPayEscrow, ());
     let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let token_id = env.register(MockRevocableToken, ());
+    let revocable_token = MockRevocableTokenClient::new(&env, &token_id);
 
     let admin_addr = Address::generate(&env);
     let arbiter_addr = Address::generate(&env);
@@ -2132,15 +2211,13 @@ fn test_arbiter_unstake_blocked_during_active_disputes() {
     let contract_id = env.register(TrustPayEscrow, ());
     let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
 
+    let token_id = env.register(MockRevocableToken, ());
+    let revocable_token = MockRevocableTokenClient::new(&env, &token_id);
+
     let admin_addr = Address::generate(&env);
     let client_addr = Address::generate(&env);
     let freelancer_addr = Address::generate(&env);
     let arbiter_addr = Address::generate(&env);
-
-    let token_admin = Address::generate(&env);
-    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
-    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
-    let token_client = token::Client::new(&env, &token_contract);
 
     escrow_client.initialize(&admin_addr, &None);
     escrow_client.configure_arbiter_staking(&token_contract, &1000, &2000);
@@ -2157,8 +2234,8 @@ fn test_arbiter_unstake_blocked_during_active_disputes() {
         &client_addr,
         &Some(freelancer_addr.clone()),
         &arbiter_addr,
-        &token_contract,
-        &p2_amounts,
+        &token_id,
+        &amounts,
         &false,
     );
 
@@ -2193,6 +2270,9 @@ fn test_arbiter_14_day_inactivity_slashing_accounting() {
     let contract_id = env.register(TrustPayEscrow, ());
     let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
 
+    let token_id = env.register(MockRevocableToken, ());
+    let revocable_token = MockRevocableTokenClient::new(&env, &token_id);
+
     let admin_addr = Address::generate(&env);
     let treasury_addr = Address::generate(&env);
     let client_addr = Address::generate(&env);
@@ -2201,10 +2281,8 @@ fn test_arbiter_14_day_inactivity_slashing_accounting() {
     let arb2 = Address::generate(&env);
     let arb3 = Address::generate(&env);
 
-    let token_admin = Address::generate(&env);
-    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
-    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
-    let token_client = token::Client::new(&env, &token_contract);
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    escrow_client.set_treasury(&treasury_addr);
 
     escrow_client.initialize(&admin_addr, &None);
     escrow_client.set_treasury(&treasury_addr);
@@ -2237,6 +2315,29 @@ fn test_arbiter_14_day_inactivity_slashing_accounting() {
         &amounts,
         &false,
     );
+    revocable_token.mint(&oracle_addr, &100);
+    escrow_client.accrue_yield(&oracle_addr, &p2, &100);
+
+    let d = String::from_str(&env, "ipfs://QmFinalYieldFallback");
+    escrow_client.submit_milestone(&p2, &0, &d);
+
+    // Freeze client before final approval; freelancer + treasury still get paid immediately
+    revocable_token.freeze(&client_addr);
+    escrow_client.approve_milestone(&p2, &0, &None);
+
+    assert_eq!(revocable_token.balance(&freelancer_addr), 1000);
+    assert_eq!(revocable_token.balance(&treasury_addr), 30);
+    assert_eq!(escrow_client.get_claimable_payout(&client_addr, &token_id), 70);
+    assert_eq!(escrow_client.get_total_claimable(&token_id), 530 + 70);
+
+    // Everyone unfreezes and claims all pending payouts cleanly
+    revocable_token.unfreeze(&client_addr);
+    assert_eq!(escrow_client.claim_pending_payout(&freelancer_addr, &token_id, &None), 500);
+    assert_eq!(escrow_client.claim_pending_payout(&treasury_addr, &token_id, &None), 30);
+    assert_eq!(escrow_client.claim_pending_payout(&client_addr, &token_id, &None), 70);
+    assert_eq!(escrow_client.get_total_claimable(&token_id), 0);
+    assert_eq!(revocable_token.balance(&contract_id), 0);
+}
 
     // Raise dispute: all 3 assigned arbiters have active_disputes_count == 1
     escrow_client.raise_dispute(&client_addr, &p_id);
